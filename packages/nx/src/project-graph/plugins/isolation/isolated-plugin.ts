@@ -500,6 +500,7 @@ async function startPluginWorker(name: string) {
       workerPath,
       ipcPath,
       name,
+      String(process.pid), // passed to worker for parent-alive monitoring
     ],
     {
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -531,11 +532,34 @@ async function startPluginWorker(name: string) {
   let attempts = 0;
   return new Promise<{ worker: ChildProcess; socket: Socket }>(
     (resolve, reject) => {
+      // If the worker exits before we connect (e.g. its connection timeout
+      // expired while the event loop was blocked by another spawn), detect
+      // it immediately instead of polling a dead process for 100+ seconds.
+      let workerExited = false;
+      let workerExitCode: number | null = null;
+      const earlyExitHandler = (code: number | null) => {
+        workerExited = true;
+        workerExitCode = code;
+      };
+      worker.once('exit', earlyExitHandler);
+
       const id = setInterval(async () => {
+        if (workerExited) {
+          clearInterval(id);
+          reject(
+            new Error(
+              `Plugin worker for "${name}" exited with code ${workerExitCode} before a connection could be established. ` +
+                'This can happen on Windows when antivirus software or system load causes process spawning to take longer than expected, ' +
+                'preventing the parent process from connecting to the worker in time.'
+            )
+          );
+          return;
+        }
         const socket = await isServerAvailable(ipcPath);
         if (socket) {
           socket.unref();
           clearInterval(id);
+          worker.removeListener('exit', earlyExitHandler);
           logger.verbose(
             `[isolated-plugin] connected to worker for "${name}" (pid: ${worker.pid}) after ${attempts} attempt(s)`
           );

@@ -35,16 +35,40 @@ let plugin: LoadedNxPlugin;
 
 const socketPath = process.argv[2];
 const expectedPluginName = process.argv[3];
+// The parent passes its own PID so the worker can detect abandonment reliably.
+const parentPid = process.argv[4]
+  ? parseInt(process.argv[4], 10)
+  : process.ppid;
 
-let connectErrorTimeout = setErrorTimeout(
-  5000,
-  `The plugin worker for ${expectedPluginName} is exiting as it was not connected to within 5 seconds. ` +
-    'Plugin workers expect to receive a socket connection from the parent process shortly after being started. ' +
-    'If you are seeing this issue, please report it to the Nx team at https://github.com/nrwl/nx/issues.'
-);
+// Instead of a fixed wall-clock timeout, we monitor whether the parent process
+// is still alive. A wall-clock timeout fails on Windows when spawn() blocks the
+// parent's event loop (due to CreateProcessW / antivirus scanning): the parent
+// is alive but cannot connect yet. As long as the parent is alive, we keep
+// waiting; we only exit once the parent is genuinely gone.
+let connectParentCheck: ReturnType<typeof setInterval> | undefined;
+if (environment.NX_PLUGIN_NO_TIMEOUTS !== 'true') {
+  connectParentCheck = setInterval(() => {
+    try {
+      // Signal 0 only checks process existence — no signal is actually sent.
+      process.kill(parentPid, 0);
+    } catch {
+      // Parent is gone — we were abandoned.
+      logger.error(
+        `The plugin worker for ${expectedPluginName} is exiting because the parent process (${parentPid}) is no longer alive.`
+      );
+      process.exit(1);
+    }
+  }, 500);
+  // unref() so this interval does not prevent the process from exiting
+  // naturally when all other work is done.
+  connectParentCheck.unref();
+}
 
 const server = createServer((socket) => {
-  connectErrorTimeout?.clear();
+  if (connectParentCheck !== undefined) {
+    clearInterval(connectParentCheck);
+    connectParentCheck = undefined;
+  }
   logger.verbose(
     `[plugin-worker] "${expectedPluginName}" (pid: ${process.pid}) connected`
   );
